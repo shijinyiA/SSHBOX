@@ -74,4 +74,4 @@ pyinstaller -F -w -i 1.ico main.py
 - 盒子服务器数据导入/导出
 
 ## 开源协议
-本项目遵循Apache License2.0开源并发布，您可以在遵守协议的前提下自由使用、修改和分发本项目的代码。
+MIT + NO CLAUDE License (MITNC-1.0)
