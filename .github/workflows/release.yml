@@ -67,7 +67,7 @@ jobs:
       - name: Syntax check
         shell: pwsh
         run: |
-          python -m py_compile *.py
+          python -c "import glob, py_compile; files = sorted(glob.glob('*.py')); [py_compile.compile(f, doraise=True) for f in files]; print(f'Compiled {len(files)} files')"
 
       - name: Build single-file executable with PyInstaller
         shell: pwsh
