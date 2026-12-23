@@ -1,0 +1,114 @@
+name: Release Windows Executable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "可选：手动指定发布标签（如 v2.0.0）。留空则仅构建上传 Artifact。"
+        required: false
+        type: string
+      draft:
+        description: "是否创建为草稿 Release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Windows x64 (.exe)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies and PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Resolve version tag
+        id: version
+        shell: pwsh
+        run: |
+          $tag = ""
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag_name }}") {
+            $tag = "${{ inputs.tag_name }}"
+          }
+          if ($tag) {
+            $isPrerelease = $tag -match "-"
+            "tag=$tag" >> $env:GITHUB_OUTPUT
+            "file_version=$tag" >> $env:GITHUB_OUTPUT
+            "is_release=true" >> $env:GITHUB_OUTPUT
+            "prerelease=$($isPrerelease.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          } else {
+            $shortSha = "${{ github.sha }}".Substring(0, 7)
+            "tag=" >> $env:GITHUB_OUTPUT
+            "file_version=dev-$shortSha" >> $env:GITHUB_OUTPUT
+            "is_release=false" >> $env:GITHUB_OUTPUT
+            "prerelease=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Syntax check
+        shell: pwsh
+        run: |
+          python -m py_compile *.py
+
+      - name: Build single-file executable with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed `
+            --name "SSHBOX" `
+            --icon "1.ico" `
+            --add-data "1.ico;." `
+            --add-data "hk4e_zh-cn.ttf;." `
+            --collect-data qfluentwidgets `
+            --hidden-import paramiko `
+            --hidden-import cryptography `
+            main.py
+
+      - name: Prepare release assets and SHA256 checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_assets | Out-Null
+          $ver = "${{ steps.version.outputs.file_version }}"
+          $assetName = "SSHBOX-$ver-windows-x64.exe"
+          Copy-Item "dist\SSHBOX.exe" "release_assets\$assetName"
+          $hash = (Get-FileHash "release_assets\$assetName" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $assetName" | Set-Content -Path "release_assets\SHA256SUMS.txt" -Encoding UTF8
+          Get-ChildItem release_assets
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SSHBOX-${{ steps.version.outputs.file_version }}-windows-x64
+          path: release_assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.is_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: SSHBOX ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          draft: ${{ inputs.draft == true }}
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
+          files: |
+            release_assets/*.exe
+            release_assets/SHA256SUMS.txt

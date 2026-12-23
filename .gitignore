@@ -1,5 +1,10 @@
-.venv
-
-__pycache__
-
-app_config.json
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+servers.json
+build/
+dist/
+*.spec
+.pytest_cache/
+release_assets/

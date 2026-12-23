@@ -1,194 +1,303 @@
-from PyQt5.QtCore import pyqtSignal, Qt, QTimer
-from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QInputDialog, 
-                            QMessageBox, QSplitter, QTabWidget, QTabBar as QtTabBar)
-from qfluentwidgets import (FluentIcon as FIF, InfoBar, InfoBarPosition, 
-                           CardWidget, PushButton)
+"""基于 WinUI 3 Fluent TabBar 的多会话终端工作区"""
+import uuid
+from dataclasses import dataclass
+from typing import Dict, Optional
 
-from config import ServerConfig
-from terminal import SSHTerminalInterface
+from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtGui import QCursor
+from PyQt5.QtWidgets import QHBoxLayout, QSplitter, QStackedWidget, QVBoxLayout, QWidget
+from qfluentwidgets import (
+    Action,
+    FluentIcon as FIF,
+    MessageBox,
+    RoundMenu,
+    TabBar,
+    TabCloseButtonDisplayMode,
+)
+
+from config import ServerConfig, load_servers
 from sftp import SFTPFileInterface
+from terminal import SSHTerminalInterface
+from theme import EmptyStateWidget, make_input_dialog
+
+
+@dataclass
+class SessionRecord:
+    route_key: str
+    name: str
+    server: ServerConfig
+    splitter: QSplitter
+    terminal: SSHTerminalInterface
+    sftp: Optional[SFTPFileInterface] = None
 
 
 class TerminalTabWidget(QWidget):
+    """使用唯一 route_key 管理多标签终端，彻底消除拖拽重排或关闭首标签页导致的索引越界崩溃。"""
+
     disconnected = pyqtSignal()
-    
-    def __init__(self, parent=None):
+    openServersRequested = pyqtSignal()
+    sessionCountChanged = pyqtSignal(int)
+
+    def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.terminals = {}
-        self.is_closing = False
-        self.setup_ui()
-    
-    def setup_ui(self):
+        self.setObjectName("terminalInterface")
+        self._sessions: Dict[str, SessionRecord] = {}
+        self._setup_ui()
+
+    def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(8, 6, 8, 0)
         layout.setSpacing(0)
-        
-        toolbar = CardWidget(self)
-        toolbar_layout = QHBoxLayout(toolbar)
-        toolbar_layout.setContentsMargins(10, 5, 10, 5)
-        
-        self.add_terminal_btn = PushButton("新建终端", self)
-        self.add_terminal_btn.setIcon(FIF.ADD)
-        self.add_terminal_btn.clicked.connect(self.request_new_terminal)
-        toolbar_layout.addWidget(self.add_terminal_btn)
-        
-        toolbar_layout.addStretch()
-        layout.addWidget(toolbar)
-        
-        self.tab_widget = QTabWidget(self)
-        self.tab_widget.setTabsClosable(True)
-        self.tab_widget.setMovable(True)
-        self.tab_widget.tabCloseRequested.connect(self.close_terminal)
-        self.tab_widget.tabBarDoubleClicked.connect(self.rename_terminal)
-        layout.addWidget(self.tab_widget)
-    
-    def request_new_terminal(self):
-        InfoBar.info("提示", "请从服务器列表选择要连接的服务器", parent=self,
-                    position=InfoBarPosition.TOP)
-    
-    def add_terminal(self, server: ServerConfig, custom_name: str = None):
-        if custom_name:
-            tab_name = custom_name
-        else:
-            tab_name = f"{server.name}"
-        
+
+        # 顶部 Fluent TabBar
+        bar_row = QHBoxLayout()
+        bar_row.setContentsMargins(4, 0, 4, 0)
+        bar_row.setSpacing(0)
+
+        self.tab_bar = TabBar(self)
+        self.tab_bar.setMovable(True)
+        self.tab_bar.setScrollable(True)
+        self.tab_bar.setTabShadowEnabled(True)
+        self.tab_bar.setAddButtonVisible(True)
+        self.tab_bar.setCloseButtonDisplayMode(TabCloseButtonDisplayMode.ON_HOVER)
+        self.tab_bar.setTabMaximumWidth(220)
+        self.tab_bar.setContextMenuPolicy(Qt.CustomContextMenu)
+
+        self.tab_bar.tabAddRequested.connect(self._show_quick_connect_menu)
+        self.tab_bar.tabCloseRequested.connect(self.close_terminal_by_index)
+        self.tab_bar.currentChanged.connect(self._on_current_tab_changed)
+        self.tab_bar.tabBarDoubleClicked.connect(self.rename_terminal_by_index)
+        self.tab_bar.customContextMenuRequested.connect(self._show_tab_context_menu)
+
+        bar_row.addWidget(self.tab_bar)
+        layout.addLayout(bar_row)
+
+        # 内容区堆栈（空状态 + 各会话 Splitter）
+        self.stack = QStackedWidget(self)
+        self.stack.setStyleSheet("background: transparent;")
+
+        self.empty_state = EmptyStateWidget(
+            FIF.COMMAND_PROMPT,
+            "暂无活跃终端会话",
+            "前往服务器管理页面双击任意服务器，或点击上方「+」快速建立新的 SSH 连接。",
+            action_text="前往服务器管理",
+            parent=self,
+        )
+        self.empty_state.clicked.connect(self.openServersRequested.emit)
+        self.stack.addWidget(self.empty_state)
+        layout.addWidget(self.stack, 1)
+
+        self.tab_bar.hide()
+
+    def _show_quick_connect_menu(self) -> None:
+        servers = load_servers()
+        menu = RoundMenu(parent=self)
+        if servers:
+            for srv in servers:
+                label = f"{srv.name}  ({srv.username}@{srv.host})" if srv.name else f"{srv.username}@{srv.host}"
+                action = Action(FIF.IOT, label)
+                action.triggered.connect(lambda _checked=False, s=srv: self.add_terminal(s))
+                menu.addAction(action)
+            menu.addSeparator()
+        open_mgr = Action(FIF.ADD, "打开服务器管理...")
+        open_mgr.triggered.connect(self.openServersRequested.emit)
+        menu.addAction(open_mgr)
+        menu.exec(QCursor.pos())
+
+    def _show_tab_context_menu(self, _pos) -> None:
+        current = self.tab_bar.currentTab()
+        if current is None:
+            return
+        route_key = current.routeKey()
+        if route_key not in self._sessions:
+            return
+
+        menu = RoundMenu(parent=self)
+        rename_action = Action(FIF.EDIT, "重命名标签页")
+        rename_action.triggered.connect(lambda: self.rename_terminal(route_key))
+        menu.addAction(rename_action)
+
+        sftp_action = Action(FIF.FOLDER, "展开/折叠 SFTP 面板")
+        sftp_action.triggered.connect(lambda: self._toggle_sftp(route_key))
+        menu.addAction(sftp_action)
+
+        menu.addSeparator()
+
+        close_action = Action(FIF.CLOSE, "关闭标签页")
+        close_action.triggered.connect(lambda: self.close_terminal(route_key))
+        menu.addAction(close_action)
+        menu.exec(QCursor.pos())
+
+    def add_terminal(self, server: ServerConfig, custom_name: Optional[str] = None, auto_connect: bool = True) -> str:
+        """创建并添加新的终端标签页，返回唯一 route_key。"""
+        route_key = f"ssh-{uuid.uuid4().hex}"
+        tab_name = (custom_name or server.name or server.host).strip()
+
         terminal = SSHTerminalInterface(server)
-        
         splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(4)
+        splitter.setChildrenCollapsible(False)
         splitter.addWidget(terminal)
-        
-        index = self.tab_widget.addTab(splitter, f"{tab_name} (连接中...)")
-        
-        self.terminals[index] = {
-            "terminal": terminal,
-            "sftp": None,
-            "server": server,
-            "name": tab_name,
-            "splitter": splitter
-        }
-        
-        terminal.connect_to_server()
-        
-        def on_connect_success():
-            current_index = self.get_terminal_index(terminal)
-            if current_index >= 0:
-                self.tab_widget.setTabText(current_index, tab_name)
-                
-                ssh_client = terminal.get_ssh_client()
-                if ssh_client:
-                    sftp = SFTPFileInterface(ssh_client)
-                    splitter.addWidget(sftp)
-                    splitter.setSizes([800, 400])
-                    splitter.setStretchFactor(0, 3)
-                    splitter.setStretchFactor(1, 2)
-                    sftp.load_directory("/")
-                    self.terminals[current_index]["sftp"] = sftp
-        
-        def on_connect_error(error):
-            current_index = self.get_terminal_index(terminal)
-            if current_index >= 0:
-                self.tab_widget.setTabText(current_index, f"{tab_name} (连接失败)")
-        
-        terminal.ssh_client.connected.connect(on_connect_success) if terminal.ssh_client else None
-        terminal.ssh_client.error_occurred.connect(on_connect_error) if terminal.ssh_client else None
-        
-        terminal.disconnected.connect(lambda: self.on_terminal_disconnected_by_object(terminal))
-        
-        self.tab_widget.setCurrentIndex(index)
-        
-        return index
-    
-    def get_terminal_index(self, terminal):
-        for idx, info in self.terminals.items():
-            if info["terminal"] == terminal:
-                return idx
+
+        record = SessionRecord(
+            route_key=route_key,
+            name=tab_name,
+            server=server,
+            splitter=splitter,
+            terminal=terminal,
+            sftp=None,
+        )
+        self._sessions[route_key] = record
+
+        self.stack.addWidget(splitter)
+        self.tab_bar.show()
+        self.tab_bar.addTab(routeKey=route_key, text=f"{tab_name} (连接中...)" if auto_connect else tab_name, icon=FIF.COMMAND_PROMPT)
+        self.tab_bar.setCurrentTab(route_key)
+        self.stack.setCurrentWidget(splitter)
+
+        # 在启动连接前先绑定全部信号，避免极快连接或失败时的信号竞态
+        terminal.connectSucceeded.connect(lambda rk=route_key: self._on_connect_succeeded(rk))
+        terminal.connectFailed.connect(lambda err, rk=route_key: self._on_connect_failed(rk, err))
+        terminal.disconnected.connect(lambda rk=route_key: self._on_terminal_disconnected(rk))
+        terminal.toggleSftpRequested.connect(lambda rk=route_key: self._toggle_sftp(rk))
+
+        if auto_connect:
+            terminal.connect_to_server()
+
+        self.sessionCountChanged.emit(len(self._sessions))
+        return route_key
+
+    def _on_connect_succeeded(self, route_key: str) -> None:
+        record = self._sessions.get(route_key)
+        if record is None:
+            return
+
+        idx = self._find_tab_index(route_key)
+        if idx >= 0:
+            self.tab_bar.setTabText(idx, record.name)
+
+        ssh_client = record.terminal.get_ssh_client()
+        if ssh_client is not None:
+            if record.sftp is not None:
+                record.sftp.cleanup()
+                record.sftp.deleteLater()
+                record.sftp = None
+            sftp = SFTPFileInterface(ssh_client)
+            record.splitter.addWidget(sftp)
+            record.splitter.setStretchFactor(0, 3)
+            record.splitter.setStretchFactor(1, 2)
+            record.splitter.setSizes([710, 490])
+            record.sftp = sftp
+            sftp.load_directory("~")
+
+    def _on_connect_failed(self, route_key: str, _error: str) -> None:
+        record = self._sessions.get(route_key)
+        if record is None:
+            return
+        idx = self._find_tab_index(route_key)
+        if idx >= 0:
+            self.tab_bar.setTabText(idx, f"{record.name} (失败)")
+
+    def _on_terminal_disconnected(self, route_key: str) -> None:
+        record = self._sessions.get(route_key)
+        if record is None:
+            return
+        idx = self._find_tab_index(route_key)
+        if idx >= 0:
+            self.tab_bar.setTabText(idx, f"{record.name} (已断开)")
+
+    def _toggle_sftp(self, route_key: str) -> None:
+        record = self._sessions.get(route_key)
+        if record is None or record.sftp is None:
+            return
+        record.sftp.toggle_collapse()
+        if not record.sftp.is_collapsed():
+            total = max(1, record.splitter.width())
+            sftp_w = max(320, min(int(total * 0.40), 520))
+            record.splitter.setSizes([max(360, total - sftp_w), sftp_w])
+
+    def _find_tab_index(self, route_key: str) -> int:
+        for i in range(self.tab_bar.count()):
+            item = self.tab_bar.tabItem(i)
+            if item is not None and item.routeKey() == route_key:
+                return i
         return -1
-    
-    def close_terminal(self, index: int):
-        if index not in self.terminals or self.is_closing:
+
+    def _on_current_tab_changed(self, index: int) -> None:
+        if index < 0:
+            self.stack.setCurrentWidget(self.empty_state)
             return
-        
-        reply = QMessageBox.question(
-            self, "确认关闭",
-            f"确定要关闭终端 '{self.terminals[index]['name']}' 吗？",
-            QMessageBox.Yes | QMessageBox.No
-        )
-        
-        if reply == QMessageBox.No:
+        item = self.tab_bar.tabItem(index)
+        if item is None:
             return
-        
-        self.is_closing = True
-        
-        terminal_info = self.terminals[index]
-        terminal = terminal_info["terminal"]
-        
-        try:
-            terminal.disconnected.disconnect()
-        except:
-            pass
-        
-        terminal.disconnect()
-        
-        self.tab_widget.removeTab(index)
-        
-        terminal_info["splitter"].deleteLater()
-        del self.terminals[index]
-        
-        new_terminals = {}
-        tab_count = self.tab_widget.count()
-        sorted_indices = sorted(self.terminals.keys())
-        
-        for new_idx in range(tab_count):
-            old_idx = sorted_indices[new_idx if new_idx < index else new_idx + 1] if new_idx < len(sorted_indices) else None
-            if old_idx is not None and old_idx in self.terminals:
-                new_terminals[new_idx] = self.terminals[old_idx]
-        
-        self.terminals = new_terminals
-        
-        self.is_closing = False
-        
-        if len(self.terminals) == 0:
+        record = self._sessions.get(item.routeKey())
+        if record is not None:
+            self.stack.setCurrentWidget(record.splitter)
+
+    def close_terminal_by_index(self, index: int) -> None:
+        item = self.tab_bar.tabItem(index)
+        if item is None:
+            return
+        self.close_terminal(item.routeKey())
+
+    def close_terminal(self, route_key: str, force: bool = False) -> None:
+        record = self._sessions.get(route_key)
+        if record is None:
+            return
+
+        if not force and record.terminal.is_active_session():
+            msg = MessageBox("确认关闭", f"确定要关闭并断开终端「{record.name}」吗？", self.window())
+            msg.yesButton.setText("关闭")
+            msg.cancelButton.setText("取消")
+            if not msg.exec():
+                return
+
+        self._sessions.pop(route_key, None)
+
+        if record.sftp is not None:
+            record.sftp.cleanup()
+        record.terminal.disconnect()
+
+        idx = self._find_tab_index(route_key)
+        if idx >= 0:
+            self.tab_bar.removeTab(idx)
+
+        self.stack.removeWidget(record.splitter)
+        record.splitter.deleteLater()
+
+        count = len(self._sessions)
+        self.sessionCountChanged.emit(count)
+        if count == 0:
+            self.tab_bar.hide()
+            self.stack.setCurrentWidget(self.empty_state)
             self.disconnected.emit()
-    
-    def on_terminal_disconnected_by_object(self, terminal):
-        if self.is_closing:
+
+    def rename_terminal_by_index(self, index: int) -> None:
+        item = self.tab_bar.tabItem(index)
+        if item is None:
             return
-        
-        index = self.get_terminal_index(terminal)
-        if index >= 0:
-            self.is_closing = True
-            self.tab_widget.removeTab(index)
-            if index in self.terminals:
-                self.terminals[index]["splitter"].deleteLater()
-                del self.terminals[index]
-            
-            new_terminals = {}
-            for new_idx in range(self.tab_widget.count()):
-                old_indices = sorted([k for k in self.terminals.keys() if k != index])
-                if new_idx < len(old_indices):
-                    new_terminals[new_idx] = self.terminals[old_indices[new_idx]]
-            
-            self.terminals = new_terminals
-            self.is_closing = False
-            
-            if len(self.terminals) == 0:
-                self.disconnected.emit()
-    
-    def rename_terminal(self, index: int):
-        if index not in self.terminals:
+        self.rename_terminal(item.routeKey())
+
+    def rename_terminal(self, route_key: str) -> None:
+        record = self._sessions.get(route_key)
+        if record is None:
             return
-        
-        current_name = self.terminals[index]["name"]
-        new_name, ok = QInputDialog.getText(
-            self, "重命名终端", "输入新名称:",
-            text=current_name
-        )
-        
-        if ok and new_name.strip():
-            self.terminals[index]["name"] = new_name.strip()
-            self.tab_widget.setTabText(index, new_name.strip())
-            terminal = self.terminals[index]["terminal"]
-            terminal.status_label.setText(f"连接到: {new_name.strip()}")
-    
+        new_name = make_input_dialog(self.window(), "重命名终端", "请输入新的标签页名称", default_text=record.name)
+        if not new_name:
+            return
+        record.name = new_name
+        record.terminal.set_display_name(new_name)
+        idx = self._find_tab_index(route_key)
+        if idx >= 0:
+            self.tab_bar.setTabText(idx, new_name)
+
+    def close_all_terminals(self) -> None:
+        """退出应用时强制关闭所有终端会话与 SFTP 线程。"""
+        for route_key in list(self._sessions.keys()):
+            self.close_terminal(route_key, force=True)
+
     def has_terminals(self) -> bool:
-        return len(self.terminals) > 0
+        return len(self._sessions) > 0
+
+    def session_count(self) -> int:
+        return len(self._sessions)

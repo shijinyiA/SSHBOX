@@ -1,716 +1,646 @@
+"""WinUI 3 异步队列化 SFTP 文件管理面板"""
 import os
-from PyQt5.QtCore import pyqtSignal, Qt, QMimeData, QUrl, QPoint, QEasingCurve, QPropertyAnimation
-from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QTreeWidget, 
-                                    QTreeWidgetItem, QHeaderView, QFileDialog, QProgressBar,
-                                    QAbstractItemView, QApplication, QMenu, QInputDialog,
-                                    QFrame, QSizePolicy)
-from PyQt5.QtGui import QDrag, QIcon, QCursor, QPainter, QColor
-from qfluentwidgets import (PushButton, LineEdit, SubtitleLabel, BodyLabel,
-                                   InfoBar, InfoBarPosition, FluentIcon as FIF,
-                                   PrimaryPushButton, CardWidget, MessageBox,
-                                   ProgressBar, Action, RoundMenu)
+import posixpath
+from collections import deque
+from datetime import datetime
+from typing import Deque, Dict, List, Optional, Tuple
 
-from ssh import SSHClient, FileTransferWorker
+from PyQt5.QtCore import QPoint, Qt, pyqtSignal
+from PyQt5.QtGui import QCursor
+from PyQt5.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QFileDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QSizePolicy,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import (
+    Action,
+    CaptionLabel,
+    FluentIcon as FIF,
+    InfoBar,
+    InfoBarPosition,
+    LineEdit,
+    MessageBox,
+    ProgressBar,
+    PushButton,
+    RoundMenu,
+    SimpleCardWidget,
+    StrongBodyLabel,
+    TransparentToolButton,
+    TreeWidget,
+)
+
+from ssh import FileTransferWorker, SFTPListWorker, SSHClient
+from theme import make_input_dialog, secondary_label
 
 
 def format_size(size: int) -> str:
-    for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
-        if size < 1024:
-            return f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{size:.1f} PB"
+    value = float(max(0, size))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024.0:
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} PB"
 
 
-class FileTreeWidget(QTreeWidget):
-    
-    filesDropped = pyqtSignal(list, str)  # 本地文件列表, 远程目标目录
-    downloadRequested = pyqtSignal(str, str)  # 远程路径, 文件名
-    renameRequested = pyqtSignal(str, str)  # 旧路径, 新名称
-    deleteRequested = pyqtSignal(list)  # 要删除的路径列表
-    
-    def __init__(self, parent=None):
+def format_mtime(ts: int) -> str:
+    if not ts:
+        return "-"
+    try:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return "-"
+
+
+class FileTreeWidget(TreeWidget):
+    """主题自适应的 SFTP 文件树（仅接收外部本地文件拖拽上传，避免内部自拖放损坏远端文件）。"""
+
+    filesDropped = pyqtSignal(list, str)
+    downloadRequested = pyqtSignal(list)
+    renameRequested = pyqtSignal(str, str)
+    deleteRequested = pyqtSignal(list)
+    copyPathRequested = pyqtSignal(str)
+
+    def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setup_ui()
         self.current_path = "/"
-        
-        self.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.customContextMenuRequested.connect(self.show_context_menu)
-        
-    def setup_ui(self):
-        self.setHeaderLabels(["名称", "大小", "类型"])
-        self.setColumnWidth(0, 200)
-        self.setColumnWidth(1, 100)
-        self.setColumnWidth(2, 80)
-        
-        self.header().setSectionResizeMode(0, QHeaderView.Interactive)  # 名称列可调整
-        self.header().setSectionResizeMode(1, QHeaderView.Fixed)       # 大小列固定
-        self.header().setSectionResizeMode(2, QHeaderView.Fixed)       # 类型列固定
-        
-        self.setAcceptDrops(True)
-        self.setDragEnabled(True)
-        self.setDragDropMode(QAbstractItemView.DragDrop)
-        self.setDefaultDropAction(Qt.CopyAction)
-        
+        self._setup_ui()
+
+    def _setup_ui(self) -> None:
+        self.setHeaderLabels(["名称", "大小", "修改时间"])
+        header = self.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        self.setRootIsDecorated(False)
+        self.setUniformRowHeights(True)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.setAlternatingRowColors(True)
-        
-        # 设置样式
-        self.setStyleSheet("""
-            QTreeWidget {
-                border: 1px solid #e0e0e0;
-                border-radius: 6px;
-                background-color: white;
-            }
-            QTreeWidget::item {
-                padding: 5px;
-                border-bottom: 1px solid #f0f0f0;
-            }
-            QTreeWidget::item:selected {
-                background-color: #0078d4;
-                color: white;
-            }
-            QTreeWidget::item:hover {
-                background-color: #f0f0f0;
-            }
-        """)
-    
-    def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
+        self.setAcceptDrops(True)
+        self.setDragEnabled(False)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_context_menu)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.source() is not self and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        if event.source() is not self and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dropEvent(self, event) -> None:
+        if event.source() is self or not event.mimeData().hasUrls():
+            event.ignore()
+            return
+        files = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        if files:
+            self.filesDropped.emit(files, self.current_path)
             event.acceptProposedAction()
         else:
-            super().dragEnterEvent(event)
-    
-    def dragMoveEvent(self, event):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-        else:
-            super().dragMoveEvent(event)
-    
-    def dropEvent(self, event):
-        """处理文件拖放"""
-        if event.mimeData().hasUrls():
-            files = []
-            for url in event.mimeData().urls():
-                if url.isLocalFile():
-                    files.append(url.toLocalFile())
-            
-            if files:
-                self.filesDropped.emit(files, self.current_path)
-            
-            event.acceptProposedAction()
-        else:
-            super().dropEvent(event)
-    
-    def startDrag(self, supportedActions):
-        """开始拖拽 - 用于下载文件"""
-        items = self.selectedItems()
-        if not items:
+            event.ignore()
+
+    def _show_context_menu(self, position: QPoint) -> None:
+        clicked = self.itemAt(position)
+        if clicked is None:
             return
-        
-        # 只处理单个文件的拖拽
-        if len(items) > 1:
-            InfoBar.warning("提示", "一次只能拖拽一个文件", parent=self.window(),
-                           position=InfoBarPosition.TOP)
-            return
-        
-        item = items[0]
-        is_dir = item.data(0, Qt.UserRole + 1)
-        
-        # 只允许拖拽文件，不允许拖拽目录
-        if is_dir:
-            InfoBar.warning("提示", "不支持拖拽文件夹，请使用右键菜单下载", parent=self.window(),
-                           position=InfoBarPosition.TOP)
-            return
-        
-        remote_path = item.data(0, Qt.UserRole)
-        file_name = item.text(0)
-        
-        # 创建MimeData
-        mime_data = QMimeData()
-        
-        # 创建一个临时文件路径用于拖拽
-        import tempfile
-        temp_dir = tempfile.gettempdir()
-        temp_file_path = os.path.join(temp_dir, file_name)
-        
-        # 创建一个空的临时文件
-        with open(temp_file_path, 'w') as f:
-            pass
-        
-        # 将临时文件路径添加到MimeData
-        url = QUrl.fromLocalFile(temp_file_path)
-        mime_data.setUrls([url])
-        
-        # 存储远程路径信息，用于后续下载
-        mime_data.setText(remote_path)
-        
-        # 创建拖拽对象
-        drag = QDrag(self)
-        drag.setMimeData(mime_data)
-        
-        # 设置拖拽图标
-        pixmap = item.icon(0).pixmap(32, 32)
-        drag.setPixmap(pixmap)
-        drag.setHotSpot(QPoint(pixmap.width() // 2, pixmap.height() // 2))
-        
-        # 执行拖拽
-        result = drag.exec_(Qt.CopyAction)
-        
-        # 删除临时文件
-        try:
-            if os.path.exists(temp_file_path):
-                os.remove(temp_file_path)
-        except:
-            pass
-        
-        # 如果拖拽成功（用户将文件拖到了某个位置），则弹出保存对话框
-        if result == Qt.CopyAction:
-            # 弹出保存对话框
-            local_path, _ = QFileDialog.getSaveFileName(
-                self, "保存文件", file_name, "所有文件 (*)"
-            )
-            if local_path:
-                # 触发下载
-                self.downloadRequested.emit(remote_path, file_name)
-                # 手动调用下载，因为downloadRequested信号不会自动传递local_path
-                self.start_download(remote_path, local_path)
-    
-    def show_context_menu(self, position: QPoint):
-        """显示右键菜单"""
-        item = self.itemAt(position)
-        if not item:
-            return
-        
-        # 创建圆角菜单
+        if not clicked.isSelected():
+            self.clearSelection()
+            clicked.setSelected(True)
+
+        selected = self.selectedItems()
         menu = RoundMenu(parent=self)
-        
-        remote_path = item.data(0, Qt.UserRole)
-        is_dir = item.data(0, Qt.UserRole + 1)
-        file_name = item.text(0)
-        
-        # 下载菜单项
-        if not is_dir:
-            download_action = Action(FIF.DOWN, "下载")
-            download_action.triggered.connect(lambda: self.downloadRequested.emit(remote_path, file_name))
-            menu.addAction(download_action)
-        
-        # 重命名菜单项
-        rename_action = Action(FIF.EDIT, "重命名")
-        rename_action.triggered.connect(lambda: self.rename_item(remote_path, file_name))
-        menu.addAction(rename_action)
-        
-        # 分隔线
+
+        file_items = [
+            (item.data(0, Qt.UserRole), item.text(0))
+            for item in selected
+            if not item.data(0, Qt.UserRole + 1)
+        ]
+        if file_items:
+            dl_text = "下载" if len(file_items) == 1 else f"下载选中的 {len(file_items)} 个文件"
+            dl_action = Action(FIF.DOWN, dl_text)
+            dl_action.triggered.connect(lambda: self.downloadRequested.emit(file_items))
+            menu.addAction(dl_action)
+
+        if len(selected) == 1:
+            remote_path = selected[0].data(0, Qt.UserRole)
+            name = selected[0].text(0)
+            rename_action = Action(FIF.EDIT, "重命名")
+            rename_action.triggered.connect(lambda: self.renameRequested.emit(remote_path, name))
+            menu.addAction(rename_action)
+
+            copy_action = Action(FIF.COPY, "复制路径")
+            copy_action.triggered.connect(lambda: self.copyPathRequested.emit(remote_path))
+            menu.addAction(copy_action)
+
         menu.addSeparator()
-        
-        # 删除菜单项
-        delete_action = Action(FIF.DELETE, "删除")
-        delete_action.triggered.connect(lambda: self.delete_items([remote_path]))
-        menu.addAction(delete_action)
-        
-        # 显示菜单
+
+        targets = [(it.data(0, Qt.UserRole), bool(it.data(0, Qt.UserRole + 1))) for it in selected]
+        del_action = Action(FIF.DELETE, f"删除 ({len(targets)})" if len(targets) > 1 else "删除")
+        del_action.triggered.connect(lambda: self.deleteRequested.emit(targets))
+        menu.addAction(del_action)
+
         menu.exec(QCursor.pos())
-    
-    def rename_item(self, old_path: str, old_name: str):
-        """重命名项目"""
-        new_name, ok = QInputDialog.getText(self, "重命名", "请输入新名称:", text=old_name)
-        if ok and new_name and new_name != old_name:
-            self.renameRequested.emit(old_path, new_name)
-    
-    def delete_items(self, paths: list):
-        """删除项目"""
-        self.deleteRequested.emit(paths)
 
 
 class SFTPFileInterface(QWidget):
-    
-    def __init__(self, ssh_client: SSHClient, parent=None):
+    """支持异步目录浏览、队列化多文件传输与安全递归删除的 WinUI 3 SFTP 面板。"""
+
+    def __init__(self, ssh_client: SSHClient, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.ssh_client = ssh_client
         self.current_path = "/"
-        self.transfer_worker = None
-        self.is_collapsed = False  # 是否已折叠
-        self.setup_ui()
-        
-    def setup_ui(self):
-        main_layout = QHBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-        
-        self.sftp_container = QFrame()
-        self.sftp_container.setObjectName("sftpContainer")
-        self.sftp_container.setStyleSheet("""
-            #sftpContainer {
-                background-color: rgba(255, 255, 255, 200);
-                border-radius: 8px;
-                border: 1px solid rgba(0, 0, 0, 10%);
-            }
-            QFrame#sftpContainer {
-                background-color: rgba(255, 255, 255, 200);
-            }
-        """)
-        
-        # SFTP布局
-        layout = QVBoxLayout(self.sftp_container)
-        layout.setContentsMargins(20, 20, 20, 20)  # 增大边距
-        layout.setSpacing(15)
-        
+        self._pending_path: Optional[str] = None
+        self._list_request_id = 0
+        self._list_worker: Optional[SFTPListWorker] = None
+        self._transfer_worker: Optional[FileTransferWorker] = None
+        self._transfer_queue: Deque[Tuple[str, str, bool]] = deque()
+        self._batch_total = 0
+        self._batch_done = 0
+        self._batch_failed = 0
+        self._is_collapsed = False
+        self._last_expanded_width = 420
+
+        self._setup_ui()
+
+    def _setup_ui(self) -> None:
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 12, 12, 12)
+        outer.setSpacing(0)
+
+        # 折叠态窄条
+        self.collapsed_bar = SimpleCardWidget(self)
+        self.collapsed_bar.setBorderRadius(8)
+        self.collapsed_bar.setFixedWidth(36)
+        collapsed_layout = QVBoxLayout(self.collapsed_bar)
+        collapsed_layout.setContentsMargins(2, 8, 2, 8)
+        collapsed_layout.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+        self.expand_button = TransparentToolButton(FIF.PAGE_LEFT, self.collapsed_bar)
+        self.expand_button.setFixedSize(28, 28)
+        self.expand_button.setToolTip("展开 SFTP 面板")
+        self.expand_button.clicked.connect(lambda: self.set_collapsed(False))
+        collapsed_layout.addWidget(self.expand_button)
+        self.collapsed_bar.hide()
+        outer.addWidget(self.collapsed_bar)
+
+        # 展开态主卡片
+        self.sftp_card = SimpleCardWidget(self)
+        self.sftp_card.setBorderRadius(8)
+        self.sftp_card.setMinimumWidth(350)
+        self.sftp_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        layout = QVBoxLayout(self.sftp_card)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+
+        # 标题行 + 操作图标
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
+        self.title_label = StrongBodyLabel("SFTP 文件", self.sftp_card)
+        title_row.addWidget(self.title_label)
+        title_row.addStretch()
+
+        self.upload_btn = PushButton(FIF.UP, "上传", self.sftp_card)
+        self.upload_btn.setFixedHeight(28)
+        self.upload_btn.clicked.connect(self.upload_files)
+        title_row.addWidget(self.upload_btn)
+
+        self.download_btn = TransparentToolButton(FIF.DOWN, self.sftp_card)
+        self.download_btn.setFixedSize(28, 28)
+        self.download_btn.setToolTip("下载选中文件")
+        self.download_btn.clicked.connect(self.download_selected)
+        title_row.addWidget(self.download_btn)
+
+        self.mkdir_btn = TransparentToolButton(FIF.FOLDER_ADD, self.sftp_card)
+        self.mkdir_btn.setFixedSize(28, 28)
+        self.mkdir_btn.setToolTip("新建文件夹")
+        self.mkdir_btn.clicked.connect(self.create_directory)
+        title_row.addWidget(self.mkdir_btn)
+
+        self.delete_btn = TransparentToolButton(FIF.DELETE, self.sftp_card)
+        self.delete_btn.setFixedSize(28, 28)
+        self.delete_btn.setToolTip("删除选中项目")
+        self.delete_btn.clicked.connect(self.delete_selected)
+        title_row.addWidget(self.delete_btn)
+
+        self.collapse_button = TransparentToolButton(FIF.CHEVRON_RIGHT, self.sftp_card)
+        self.collapse_button.setFixedSize(28, 28)
+        self.collapse_button.setToolTip("折叠 SFTP 面板")
+        self.collapse_button.clicked.connect(lambda: self.set_collapsed(True))
+        title_row.addWidget(self.collapse_button)
+        layout.addLayout(title_row)
+
         # 路径导航栏
-        nav_card = CardWidget(self.sftp_container)
-        nav_card.setMinimumHeight(60)  # 增高导航栏
-        nav_layout = QHBoxLayout(nav_card)
-        nav_layout.setContentsMargins(10, 10, 10, 10)  # 增大内边距
-        nav_layout.setSpacing(10)  # 增大间距
-        
-        self.home_button = PushButton()
-        self.home_button.setIcon(FIF.HOME)
-        self.home_button.setToolTip("主目录")
+        nav_row = QHBoxLayout()
+        nav_row.setSpacing(6)
+
+        self.home_button = TransparentToolButton(FIF.HOME, self.sftp_card)
+        self.home_button.setFixedSize(30, 30)
+        self.home_button.setToolTip("主目录 (~)")
         self.home_button.clicked.connect(self.go_home)
-        self.home_button.setFixedSize(40, 40)  # 增大按钮
-        self.home_button.setStyleSheet("""
-            QPushButton {
-                border: 1px solid rgba(0, 0, 0, 10%);
-                border-radius: 6px;  // 增大圆角
-            }
-            QPushButton:hover {
-                background-color: rgba(0, 0, 0, 5%);
-            }
-        """)
-        nav_layout.addWidget(self.home_button)
-        
-        self.up_button = PushButton()
-        self.up_button.setIcon(FIF.UP)
+        nav_row.addWidget(self.home_button)
+
+        self.up_button = TransparentToolButton(FIF.UP, self.sftp_card)
+        self.up_button.setFixedSize(30, 30)
         self.up_button.setToolTip("上级目录")
         self.up_button.clicked.connect(self.go_up)
-        self.up_button.setFixedSize(40, 40)  # 增大按钮
-        self.up_button.setStyleSheet("""
-            QPushButton {
-                border: 1px solid rgba(0, 0, 0, 10%);
-                border-radius: 6px;  # 增大圆角
-            }
-            QPushButton:hover {
-                background-color: rgba(0, 0, 0, 5%);
-            }
-        """)
-        nav_layout.addWidget(self.up_button)
-        
-        self.refresh_button = PushButton()
-        self.refresh_button.setIcon(FIF.SYNC)
-        self.refresh_button.setToolTip("刷新")
-        self.refresh_button.clicked.connect(self.refresh)
-        self.refresh_button.setFixedSize(40, 40)  # 增大按钮
-        self.refresh_button.setStyleSheet("""
-            QPushButton {
-                border: 1px solid rgba(0, 0, 0, 10%);
-                border-radius: 6px;  # 增大圆角
-            }
-            QPushButton:hover {
-                background-color: rgba(0, 0, 0, 5%);
-            }
-        """)
-        nav_layout.addWidget(self.refresh_button)
-        
-        self.path_edit = LineEdit()
-        self.path_edit.setPlaceholderText("路径")
+        nav_row.addWidget(self.up_button)
+
+        self.path_edit = LineEdit(self.sftp_card)
+        self.path_edit.setPlaceholderText("输入远端路径...")
         self.path_edit.returnPressed.connect(self.navigate_to_path)
-        self.path_edit.setMinimumWidth(200)  # 增大路径输入框
-        nav_layout.addWidget(self.path_edit)
-        
-        self.go_button = PushButton("前往")
-        self.go_button.clicked.connect(self.navigate_to_path)
-        nav_layout.addWidget(self.go_button)
-        
-        # 折叠按钮
-        self.collapse_button = PushButton()
-        self.collapse_button.setIcon(FIF.CHEVRON_RIGHT)
-        self.collapse_button.setToolTip("折叠SFTP面板")
-        self.collapse_button.clicked.connect(self.toggle_collapse)
-        self.collapse_button.setFixedSize(40, 40)  # 增大按钮
-        self.collapse_button.setStyleSheet("""
-            QPushButton {
-                border: 1px solid rgba(0, 0, 0, 10%);
-                border-radius: 6px;  # 增大圆角
-            }
-            QPushButton:hover {
-                background-color: rgba(0, 0, 0, 5%);
-            }
-        """)
-        nav_layout.addWidget(self.collapse_button)
-        
-        layout.addWidget(nav_card)
-        
-        # 文件操作按钮
-        action_card = CardWidget(self.sftp_container)
-        action_card.setMinimumHeight(60)  # 增高操作栏
-        action_layout = QHBoxLayout(action_card)
-        action_layout.setContentsMargins(10, 10, 10, 10)  # 增大内边距
-        action_layout.setSpacing(10)  # 增大间距
-        
-        self.upload_button = PrimaryPushButton("上传文件")
-        self.upload_button.setIcon(FIF.UP)
-        self.upload_button.clicked.connect(self.upload_files)
-        self.upload_button.setMinimumWidth(100)
-        action_layout.addWidget(self.upload_button)
-        
-        self.download_button = PushButton("下载文件")
-        self.download_button.setIcon(FIF.DOWN)
-        self.download_button.clicked.connect(self.download_selected)
-        self.download_button.setMinimumWidth(100)
-        action_layout.addWidget(self.download_button)
-        
-        self.mkdir_button = PushButton("新建文件夹")
-        self.mkdir_button.setIcon(FIF.FOLDER_ADD)
-        self.mkdir_button.clicked.connect(self.create_directory)
-        self.mkdir_button.setMinimumWidth(120)
-        action_layout.addWidget(self.mkdir_button)
-        
-        self.delete_button = PushButton("删除")
-        self.delete_button.setIcon(FIF.DELETE)
-        self.delete_button.clicked.connect(self.delete_selected)
-        self.delete_button.setMinimumWidth(80)
-        action_layout.addWidget(self.delete_button)
-        
-        action_layout.addStretch()
-        layout.addWidget(action_card)
-        
-        # 提示信息
-        tip_card = CardWidget(self.sftp_container)
-        tip_layout = QVBoxLayout(tip_card)
-        tip_layout.setContentsMargins(10, 10, 10, 10)  # 增大内边距
-        
-        tip_label = BodyLabel("提示: 可以直接拖拽本地文件到此处上传，或拖拽远程文件到本地下载")
-        tip_label.setStyleSheet("color: #666;")
-        tip_label.setWordWrap(True)
-        tip_layout.addWidget(tip_label)
-        layout.addWidget(tip_card)
-        
-        # 文件列表
-        file_card = CardWidget(self.sftp_container)
-        file_layout = QVBoxLayout(file_card)
-        file_layout.setContentsMargins(0, 0, 0, 0)
-        
-        self.file_tree = FileTreeWidget()
-        self.file_tree.itemDoubleClicked.connect(self.on_item_double_clicked)
-        self.file_tree.filesDropped.connect(self.on_files_dropped)
-        self.file_tree.downloadRequested.connect(self.on_download_requested)
-        self.file_tree.renameRequested.connect(self.on_rename_requested)
-        self.file_tree.deleteRequested.connect(self.on_delete_requested)
-        file_layout.addWidget(self.file_tree)
-        layout.addWidget(file_card)
-        
-        # 传输进度条
-        progress_card = CardWidget(self.sftp_container)
-        progress_card.setMinimumHeight(50)  # 增高进度栏
-        progress_layout = QHBoxLayout(progress_card)
-        progress_layout.setContentsMargins(10, 10, 10, 10)  # 增大内边距
-        
-        self.progress_label = BodyLabel("")
-        self.progress_label.setMinimumWidth(150)  # 增大标签
-        progress_layout.addWidget(self.progress_label)
-        
-        self.progress_bar = ProgressBar()
-        self.progress_bar.setVisible(False)
-        self.progress_bar.setMinimumWidth(200)  # 增大进度条
-        progress_layout.addWidget(self.progress_bar)
-        
-        progress_layout.addStretch()
-        layout.addWidget(progress_card)
-        
-        main_layout.addWidget(self.sftp_container)
-        
-        self.expand_button = PushButton()
-        self.expand_button.setIcon(FIF.CHEVRON_RIGHT)
-        self.expand_button.setToolTip("展开SFTP面板")
-        self.expand_button.clicked.connect(self.toggle_collapse)
-        self.expand_button.setVisible(False)
-        self.expand_button.setStyleSheet("""
-            QPushButton {
-                background-color: rgba(255, 255, 255, 200);
-                border-radius: 15px;
-                padding: 10px;
-                border: 1px solid rgba(0, 0, 0, 10%);
-            }
-            QPushButton:hover {
-                background-color: rgba(240, 240, 240, 220);
-            }
-        """)
-        
-        expand_container = QWidget()
-        expand_layout = QVBoxLayout(expand_container)
-        expand_layout.addWidget(self.expand_button, alignment=Qt.AlignCenter)
-        expand_layout.setContentsMargins(0, 0, 0, 0)
-        
-        main_layout.addWidget(expand_container)
-        
-        self.sftp_container.setMinimumWidth(300)
-        self.sftp_container.setMaximumWidth(16777215)  # 无限制最大宽度
-        self.sftp_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-    
-    def load_directory(self, path: str = None):
-        if path:
-            self.current_path = path
-        
-        self.file_tree.current_path = self.current_path
-        self.path_edit.setText(self.current_path)
-        
-        self.file_tree.clear()
-        
-        if not self.ssh_client or not self.ssh_client.is_connected():
-            InfoBar.error("错误", "SSH连接已断开", parent=self.window(),
-                         position=InfoBarPosition.TOP)
+        nav_row.addWidget(self.path_edit, 1)
+
+        self.refresh_button = TransparentToolButton(FIF.SYNC, self.sftp_card)
+        self.refresh_button.setFixedSize(30, 30)
+        self.refresh_button.setToolTip("刷新目录")
+        self.refresh_button.clicked.connect(self.refresh)
+        nav_row.addWidget(self.refresh_button)
+
+        layout.addLayout(nav_row)
+
+        # 文件树
+        self.file_tree = FileTreeWidget(self.sftp_card)
+        self.file_tree.itemDoubleClicked.connect(self._on_item_double_clicked)
+        self.file_tree.filesDropped.connect(self._on_files_dropped)
+        self.file_tree.downloadRequested.connect(self._on_download_requested)
+        self.file_tree.renameRequested.connect(self._on_rename_requested)
+        self.file_tree.deleteRequested.connect(self._on_delete_requested)
+        self.file_tree.copyPathRequested.connect(self._copy_path)
+        layout.addWidget(self.file_tree, 1)
+
+        # 底部状态与传输进度条
+        self.status_row = QWidget(self.sftp_card)
+        status_layout = QHBoxLayout(self.status_row)
+        status_layout.setContentsMargins(0, 2, 0, 0)
+        status_layout.setSpacing(8)
+
+        self.status_label = secondary_label(CaptionLabel("可拖放本地文件至列表上传", self.status_row))
+        status_layout.addWidget(self.status_label, 1)
+
+        self.progress_bar = ProgressBar(self.status_row)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setFixedWidth(120)
+        self.progress_bar.hide()
+        status_layout.addWidget(self.progress_bar)
+
+        self.cancel_transfer_btn = TransparentToolButton(FIF.CANCEL, self.status_row)
+        self.cancel_transfer_btn.setFixedSize(24, 24)
+        self.cancel_transfer_btn.setToolTip("取消传输")
+        self.cancel_transfer_btn.clicked.connect(self.cancel_transfers)
+        self.cancel_transfer_btn.hide()
+        status_layout.addWidget(self.cancel_transfer_btn)
+
+        layout.addWidget(self.status_row)
+        outer.addWidget(self.sftp_card)
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        if collapsed == self._is_collapsed:
             return
-        
-        files = self.ssh_client.list_dir(self.current_path)
-        
-        for name, is_dir, size in files:
+        self._is_collapsed = collapsed
+        if collapsed:
+            if self.width() > 80:
+                self._last_expanded_width = self.width()
+            self.sftp_card.hide()
+            self.collapsed_bar.show()
+            self.setMinimumWidth(48)
+            self.setMaximumWidth(48)
+        else:
+            self.collapsed_bar.hide()
+            self.sftp_card.show()
+            self.setMinimumWidth(310)
+            self.setMaximumWidth(16777215)
+        self.updateGeometry()
+
+    def toggle_collapse(self) -> None:
+        self.set_collapsed(not self._is_collapsed)
+
+    def is_collapsed(self) -> bool:
+        return self._is_collapsed
+
+    def load_directory(self, path: Optional[str] = None) -> None:
+        """异步加载远端目录（失败时保留原路径并弹窗提示）。"""
+        if not self.ssh_client or not self.ssh_client.is_connected():
+            InfoBar.error("错误", "SSH 连接已断开", parent=self.window(), position=InfoBarPosition.TOP)
+            return
+
+        target = path if path is not None else self.current_path
+        target = target.strip() or "/"
+        self._pending_path = target
+        self._list_request_id += 1
+        req_id = self._list_request_id
+
+        if self._list_worker is not None and self._list_worker.isRunning():
+            self._list_worker.cancel()
+
+        self.refresh_button.setEnabled(False)
+        self.status_label.setText("正在加载目录...")
+
+        worker = SFTPListWorker(self.ssh_client, target, req_id)
+        worker.listed.connect(self._on_dir_listed)
+        worker.failed.connect(self._on_dir_failed)
+        worker.finished.connect(lambda w=worker: self._release_list_worker(w))
+        self._list_worker = worker
+        worker.start()
+
+    def _release_list_worker(self, worker: SFTPListWorker) -> None:
+        if self._list_worker is worker:
+            self._list_worker = None
+            self.refresh_button.setEnabled(True)
+        worker.deleteLater()
+
+    def _on_dir_listed(self, req_id: int, resolved_path: str, entries: List[Dict]) -> None:
+        if req_id != self._list_request_id:
+            return
+        self.current_path = resolved_path
+        self._pending_path = None
+        self.file_tree.current_path = resolved_path
+        self.path_edit.setText(resolved_path)
+
+        self.file_tree.clear()
+        for entry in entries:
             item = QTreeWidgetItem()
+            name = entry["name"]
+            is_dir = bool(entry["is_dir"])
             item.setText(0, name)
-            
-            if is_dir:
-                item.setText(1, "-")
-                item.setText(2, "文件夹")
-                item.setIcon(0, FIF.FOLDER.icon())
-            else:
-                item.setText(1, format_size(size))
-                item.setText(2, "文件")
-                item.setIcon(0, FIF.DOCUMENT.icon())
-            
-            full_path = os.path.join(self.current_path, name).replace("\\", "/")
+            item.setText(1, "-" if is_dir else format_size(entry["size"]))
+            item.setText(2, format_mtime(entry["mtime"]))
+            kind_text = "符号链接" if entry.get("is_link") else ("文件夹" if is_dir else "文件")
+            mode_str = entry.get("mode_str", "")
+            item.setToolTip(0, f"{name}\n类型：{kind_text}" + (f"\n权限：{mode_str}" if mode_str else ""))
+            item.setIcon(0, FIF.FOLDER.icon() if is_dir else FIF.DOCUMENT.icon())
+
+            full_path = posixpath.join(resolved_path, name)
             item.setData(0, Qt.UserRole, full_path)
             item.setData(0, Qt.UserRole + 1, is_dir)
-            
             self.file_tree.addTopLevelItem(item)
-    
-    def refresh(self):
-        """刷新当前目录"""
-        self.load_directory()
-    
-    def go_home(self):
-        """返回主目录"""
-        # 直接跳转到 /root 目录
-        self.load_directory("/root")
-    
-    def go_up(self):
-        """返回上级目录"""
+
+        if not self._is_transferring():
+            self.status_label.setText(f"共 {len(entries)} 项")
+
+    def _on_dir_failed(self, req_id: int, _path: str, error: str) -> None:
+        if req_id != self._list_request_id:
+            return
+        self._pending_path = None
+        self.path_edit.setText(self.current_path)
+        if not self._is_transferring():
+            self.status_label.setText("目录加载失败")
+        InfoBar.error("加载失败", error, parent=self.window(), position=InfoBarPosition.TOP)
+
+    def refresh(self) -> None:
+        self.load_directory(self.current_path)
+
+    def go_home(self) -> None:
+        self.load_directory("~")
+
+    def go_up(self) -> None:
         if self.current_path != "/":
-            parent = os.path.dirname(self.current_path)
-            if not parent:
-                parent = "/"
+            parent = posixpath.dirname(self.current_path.rstrip("/")) or "/"
             self.load_directory(parent)
-    
-    def toggle_collapse(self):
-        """切换折叠/展开状态"""
-        if self.is_collapsed:
-            # 展开
-            self.sftp_container.setVisible(True)
-            self.expand_button.setVisible(False)
-            self.collapse_button.setIcon(FIF.CHEVRON_RIGHT)
-            self.collapse_button.setToolTip("折叠SFTP面板")
-        else:
-            # 折叠
-            self.sftp_container.setVisible(False)
-            self.expand_button.setVisible(True)
-            self.expand_button.setIcon(FIF.CHEVRON_RIGHT)
-            self.expand_button.setToolTip("展开SFTP面板")
-        
-        self.is_collapsed = not self.is_collapsed
-    
-    def navigate_to_path(self):
-        """导航到指定路径"""
+
+    def navigate_to_path(self) -> None:
         path = self.path_edit.text().strip()
         if path:
             self.load_directory(path)
-    
-    def on_item_double_clicked(self, item, column):
-        """双击项目"""
-        is_dir = item.data(0, Qt.UserRole + 1)
+
+    def _on_item_double_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
+        is_dir = bool(item.data(0, Qt.UserRole + 1))
+        remote_path = item.data(0, Qt.UserRole)
         if is_dir:
-            path = item.data(0, Qt.UserRole)
-            self.load_directory(path)
-    
-    def on_files_dropped(self, files: list, remote_dir: str):
-        """处理拖放的文件 - 上传"""
+            self.load_directory(remote_path)
+        else:
+            self._on_download_requested([(remote_path, item.text(0))])
+
+    def _copy_path(self, remote_path: str) -> None:
+        QApplication.clipboard().setText(remote_path)
+        InfoBar.success("已复制", remote_path, parent=self.window(), position=InfoBarPosition.TOP)
+
+    def _on_files_dropped(self, files: List[str], remote_dir: str) -> None:
+        tasks = []
         for local_path in files:
             if os.path.isfile(local_path):
-                file_name = os.path.basename(local_path)
-                remote_path = os.path.join(remote_dir, file_name).replace("\\", "/")
-                self.start_upload(local_path, remote_path)
-    
-    def on_download_requested(self, remote_path: str, file_name: str):
-        """处理下载请求"""
-        # 选择保存位置，默认使用文件名
-        local_path, _ = QFileDialog.getSaveFileName(
-            self, "保存文件", file_name, "所有文件 (*)"
-        )
-        if local_path:
-            self.start_download(remote_path, local_path)
-    
-    def on_rename_requested(self, old_path: str, new_name: str):
-        """处理重命名请求"""
-        if not self.ssh_client or not self.ssh_client.is_connected():
-            InfoBar.error("错误", "SSH连接已断开", parent=self.window(),
-                         position=InfoBarPosition.TOP)
+                remote_path = posixpath.join(remote_dir, os.path.basename(local_path))
+                tasks.append((local_path, remote_path, True))
+        if tasks:
+            self.enqueue_transfers(tasks)
+
+    def _on_download_requested(self, file_items: List[Tuple[str, str]]) -> None:
+        if not file_items:
             return
-        
-        # 获取新路径
-        parent_dir = os.path.dirname(old_path)
-        new_path = os.path.join(parent_dir, new_name).replace("\\", "/")
-        
-        try:
-            # 使用SFTP重命名
-            sftp = self.ssh_client.get_sftp()
-            if sftp:
-                sftp.rename(old_path, new_path)
-                InfoBar.success("成功", f"已重命名为: {new_name}", parent=self.window(),
-                               position=InfoBarPosition.TOP)
-                self.refresh()
-        except Exception as e:
-            InfoBar.error("错误", f"重命名失败: {str(e)}", parent=self.window(),
-                         position=InfoBarPosition.TOP)
-    
-    def on_delete_requested(self, paths: list):
-        """处理删除请求"""
-        if not paths:
+        if len(file_items) == 1:
+            remote_path, file_name = file_items[0]
+            local_path, _ = QFileDialog.getSaveFileName(self, "保存文件", file_name, "所有文件 (*)")
+            if local_path:
+                self.enqueue_transfers([(local_path, remote_path, False)])
             return
-        
-        # 确认删除
-        msg = MessageBox("确认删除", f"确定要删除选中的 {len(paths)} 个项目吗？", self.window())
-        if not msg.exec_():
-            return
-        
-        for path in paths:
-            # 从 file_tree 中查找对应的项目以确定类型
-            items = self.file_tree.findItems(os.path.basename(path), Qt.MatchExactly, 0)
-            if items:
-                is_dir = items[0].data(0, Qt.UserRole + 1)
-                if is_dir:
-                    self.ssh_client.rmdir(path)
-                else:
-                    self.ssh_client.remove_file(path)
-        
-        InfoBar.success("成功", "删除完成", parent=self.window(),
-                       position=InfoBarPosition.TOP)
-        self.refresh()
-    
-    def upload_files(self):
-        """选择并上传文件"""
-        files, _ = QFileDialog.getOpenFileNames(
-            self, "选择要上传的文件", "", "所有文件 (*)"
-        )
-        
-        for local_path in files:
-            file_name = os.path.basename(local_path)
-            remote_path = os.path.join(self.current_path, file_name).replace("\\", "/")
-            self.start_upload(local_path, remote_path)
-    
-    def download_selected(self):
-        """下载选中的文件"""
-        items = self.file_tree.selectedItems()
-        if not items:
-            InfoBar.warning("提示", "请先选择要下载的文件", parent=self.window(),
-                           position=InfoBarPosition.TOP)
-            return
-        
-        # 选择保存目录
+
         save_dir = QFileDialog.getExistingDirectory(self, "选择保存目录")
-        if not save_dir:
+        if save_dir:
+            tasks = [(os.path.join(save_dir, name), rpath, False) for rpath, name in file_items]
+            self.enqueue_transfers(tasks)
+
+    def _on_rename_requested(self, old_path: str, old_name: str) -> None:
+        if not self.ssh_client or not self.ssh_client.is_connected():
+            InfoBar.error("错误", "SSH 连接已断开", parent=self.window(), position=InfoBarPosition.TOP)
             return
-        
-        for item in items:
-            is_dir = item.data(0, Qt.UserRole + 1)
-            if is_dir:
-                continue  # 暂不支持下载目录
-            
-            remote_path = item.data(0, Qt.UserRole)
-            file_name = item.text(0)
-            local_path = os.path.join(save_dir, file_name)
-            self.start_download(remote_path, local_path)
-    
-    def start_upload(self, local_path: str, remote_path: str):
-        self.progress_label.setText(f"正在上传: {os.path.basename(local_path)}")
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(0)
-        
-        self.transfer_worker = FileTransferWorker(
-            self.ssh_client, local_path, remote_path, is_upload=True
-        )
-        self.transfer_worker.progress.connect(self.on_transfer_progress)
-        self.transfer_worker.finished_signal.connect(self.on_upload_finished)
-        self.transfer_worker.start()
-    
-    def start_download(self, remote_path: str, local_path: str):
-        self.progress_label.setText(f"正在下载: {os.path.basename(remote_path)}")
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(0)
-        
-        self.transfer_worker = FileTransferWorker(
-            self.ssh_client, local_path, remote_path, is_upload=False
-        )
-        self.transfer_worker.progress.connect(self.on_transfer_progress)
-        self.transfer_worker.finished_signal.connect(self.on_download_finished)
-        self.transfer_worker.start()
-    
-    def on_transfer_progress(self, transferred: int, total: int):
-        if total > 0:
-            percent = int(transferred * 100 / total)
-            self.progress_bar.setValue(percent)
-    
-    def on_upload_finished(self, success: bool, message: str):
-        self.progress_bar.setVisible(False)
-        self.progress_label.setText("")
-        
-        if success:
-            InfoBar.success("成功", "文件上传完成", parent=self.window(),
-                           position=InfoBarPosition.TOP)
+
+        new_name = make_input_dialog(self.window(), "重命名", "请输入新名称", default_text=old_name, allow_slash=False)
+        if not new_name or new_name == old_name:
+            return
+
+        parent_dir = posixpath.dirname(old_path)
+        new_path = posixpath.join(parent_dir, new_name)
+        ok, err = self.ssh_client.rename(old_path, new_path)
+        if ok:
+            InfoBar.success("已重命名", f"{old_name} → {new_name}", parent=self.window(), position=InfoBarPosition.TOP)
             self.refresh()
         else:
-            InfoBar.error("错误", f"上传失败: {message}", parent=self.window(),
-                         position=InfoBarPosition.TOP)
-    
-    def on_download_finished(self, success: bool, message: str):
-        self.progress_bar.setVisible(False)
-        self.progress_label.setText("")
-        
-        if success:
-            InfoBar.success("成功", "文件下载完成", parent=self.window(),
-                           position=InfoBarPosition.TOP)
-        else:
-            InfoBar.error("错误", f"下载失败: {message}", parent=self.window(),
-                         position=InfoBarPosition.TOP)
-    
-    def create_directory(self):
-        from PyQt5.QtWidgets import QInputDialog
-        
-        name, ok = QInputDialog.getText(self, "新建文件夹", "请输入文件夹名称:")
-        if ok and name:
-            path = os.path.join(self.current_path, name).replace("\\", "/")
-            if self.ssh_client.mkdir(path):
-                InfoBar.success("成功", f"已创建文件夹: {name}", parent=self.window(),
-                               position=InfoBarPosition.TOP)
-                self.refresh()
+            InfoBar.error("重命名失败", err, parent=self.window(), position=InfoBarPosition.TOP)
+
+    def _on_delete_requested(self, targets: List[Tuple[str, bool]]) -> None:
+        if not targets or not self.ssh_client or not self.ssh_client.is_connected():
+            return
+
+        msg = MessageBox(
+            "确认删除",
+            f"确定要删除选中的 {len(targets)} 个项目吗？目录将递归删除且不可恢复。",
+            self.window(),
+        )
+        msg.yesButton.setText("删除")
+        msg.cancelButton.setText("取消")
+        if not msg.exec():
+            return
+
+        ok_count = 0
+        errors: List[str] = []
+        for path, is_dir in targets:
+            ok, err = self.ssh_client.remove_recursive(path, is_dir=is_dir)
+            if ok:
+                ok_count += 1
             else:
-                InfoBar.error("错误", "创建文件夹失败", parent=self.window(),
-                             position=InfoBarPosition.TOP)
-    
-    def delete_selected(self):
+                errors.append(f"{posixpath.basename(path)}: {err}")
+
+        if errors:
+            InfoBar.warning(
+                f"部分删除失败 ({ok_count}/{len(targets)})",
+                errors[0],
+                parent=self.window(),
+                position=InfoBarPosition.TOP,
+            )
+        else:
+            InfoBar.success("删除成功", f"已删除 {ok_count} 个项目", parent=self.window(), position=InfoBarPosition.TOP)
+        self.refresh()
+
+    def upload_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(self, "选择要上传的文件", "", "所有文件 (*)")
+        if files:
+            tasks = [(lp, posixpath.join(self.current_path, os.path.basename(lp)), True) for lp in files]
+            self.enqueue_transfers(tasks)
+
+    def download_selected(self) -> None:
+        items = self.file_tree.selectedItems()
+        file_items = [
+            (item.data(0, Qt.UserRole), item.text(0))
+            for item in items
+            if not item.data(0, Qt.UserRole + 1)
+        ]
+        if not file_items:
+            InfoBar.warning("提示", "请先选择要下载的文件", parent=self.window(), position=InfoBarPosition.TOP)
+            return
+        self._on_download_requested(file_items)
+
+    def create_directory(self) -> None:
+        if not self.ssh_client or not self.ssh_client.is_connected():
+            InfoBar.error("错误", "SSH 连接已断开", parent=self.window(), position=InfoBarPosition.TOP)
+            return
+
+        name = make_input_dialog(self.window(), "新建文件夹", "请输入文件夹名称", allow_slash=False)
+        if not name:
+            return
+        target = posixpath.join(self.current_path, name)
+        ok, err = self.ssh_client.mkdir(target)
+        if ok:
+            InfoBar.success("已创建", f"文件夹「{name}」已创建", parent=self.window(), position=InfoBarPosition.TOP)
+            self.refresh()
+        else:
+            InfoBar.error("创建失败", err, parent=self.window(), position=InfoBarPosition.TOP)
+
+    def delete_selected(self) -> None:
         items = self.file_tree.selectedItems()
         if not items:
-            InfoBar.warning("提示", "请先选择要删除的文件", parent=self.window(),
-                           position=InfoBarPosition.TOP)
+            InfoBar.warning("提示", "请先选择要删除的项目", parent=self.window(), position=InfoBarPosition.TOP)
             return
-        
-        msg = MessageBox("确认删除", f"确定要删除选中的 {len(items)} 个项目吗？", self.window())
-        if not msg.exec_():
+        targets = [(it.data(0, Qt.UserRole), bool(it.data(0, Qt.UserRole + 1))) for it in items]
+        self._on_delete_requested(targets)
+
+    # ---------- 顺序传输队列 ----------
+
+    def _is_transferring(self) -> bool:
+        return self._transfer_worker is not None and self._transfer_worker.isRunning()
+
+    def enqueue_transfers(self, tasks: List[Tuple[str, str, bool]]) -> None:
+        if not tasks:
             return
-        
-        for item in items:
-            path = item.data(0, Qt.UserRole)
-            is_dir = item.data(0, Qt.UserRole + 1)
-            
-            if is_dir:
-                self.ssh_client.rmdir(path)
-            else:
-                self.ssh_client.remove_file(path)
-        
-        InfoBar.success("成功", "删除完成", parent=self.window(),
-                       position=InfoBarPosition.TOP)
-        self.refresh()
+        if not self._is_transferring():
+            self._batch_total = len(tasks)
+            self._batch_done = 0
+            self._batch_failed = 0
+        else:
+            self._batch_total += len(tasks)
+        self._transfer_queue.extend(tasks)
+        if not self._is_transferring():
+            self._start_next_transfer()
+
+    def _start_next_transfer(self) -> None:
+        if not self._transfer_queue:
+            self.progress_bar.hide()
+            self.cancel_transfer_btn.hide()
+            if self._batch_total > 0:
+                if self._batch_failed > 0:
+                    InfoBar.warning(
+                        "传输结束",
+                        f"成功 {self._batch_done} 个，失败 {self._batch_failed} 个",
+                        parent=self.window(),
+                        position=InfoBarPosition.TOP,
+                    )
+                else:
+                    InfoBar.success(
+                        "传输完成",
+                        f"已完成 {self._batch_done} 个文件传输",
+                        parent=self.window(),
+                        position=InfoBarPosition.TOP,
+                    )
+                self.status_label.setText("传输结束")
+                self.refresh()
+            self._batch_total = 0
+            self._batch_done = 0
+            self._batch_failed = 0
+            return
+
+        local_path, remote_path, is_upload = self._transfer_queue.popleft()
+        action = "上传" if is_upload else "下载"
+        name = os.path.basename(local_path if is_upload else remote_path)
+        current_idx = self._batch_done + self._batch_failed + 1
+
+        self.progress_bar.setValue(0)
+        self.progress_bar.show()
+        self.cancel_transfer_btn.show()
+        self.status_label.setText(f"{action} ({current_idx}/{self._batch_total}): {name}")
+
+        worker = FileTransferWorker(self.ssh_client, local_path, remote_path, is_upload=is_upload)
+        worker.progress.connect(lambda tr, tot, a=action, n=name, idx=current_idx: self._on_progress(tr, tot, a, n, idx))
+        worker.finished_signal.connect(self._on_transfer_finished)
+        self._transfer_worker = worker
+        worker.start()
+
+    def _on_progress(self, transferred: int, total: int, action: str, name: str, idx: int) -> None:
+        if total > 0:
+            pct = max(0, min(100, int(transferred * 100 / total)))
+            self.progress_bar.setValue(pct)
+            self.status_label.setText(f"{action} ({idx}/{self._batch_total}): {name} · {pct}%")
+
+    def _on_transfer_finished(self, success: bool, message: str) -> None:
+        worker = self._transfer_worker
+        self._transfer_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+        if success:
+            self._batch_done += 1
+        else:
+            self._batch_failed += 1
+            if message and message != "传输已取消":
+                InfoBar.error("传输失败", message, parent=self.window(), position=InfoBarPosition.TOP)
+
+        self._start_next_transfer()
+
+    def cancel_transfers(self) -> None:
+        self._transfer_queue.clear()
+        if self._transfer_worker is not None and self._transfer_worker.isRunning():
+            self._transfer_worker.cancel()
+
+    def cleanup(self) -> None:
+        """标签页关闭前安全取消并等待所有 SFTP 后台线程结束。"""
+        self._transfer_queue.clear()
+        if self._list_worker is not None:
+            self._list_worker.cancel()
+            if self._list_worker.isRunning():
+                self._list_worker.wait(1000)
+            self._list_worker = None
+
+        if self._transfer_worker is not None:
+            self._transfer_worker.cancel()
+            if self._transfer_worker.isRunning():
+                self._transfer_worker.wait(1500)
+            self._transfer_worker = None
